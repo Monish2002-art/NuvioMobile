@@ -1,0 +1,132 @@
+name: Build AniTV APK
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Apply AniTV rebrand (name, icon, Netflix theme, anime-only)
+        run: |
+          pip install pillow
+          cat > anitv_rebrand.py <<'PYEOF'
+          #!/usr/bin/env python3
+          """AniTV rebrand for a fresh clone of NuvioMedia/NuvioMobile (GPLv3).
+          Run from the repo root:  python3 anitv_rebrand.py
+          Needs: python3 + Pillow (pip install pillow)."""
+          import re, sys
+          from pathlib import Path
+          from PIL import Image, ImageDraw, ImageFont
+
+          ROOT = Path(".")
+          UI = ROOT / "composeApp/src/commonMain/kotlin/com/nuvio/app"
+          RES = ROOT / "composeApp/src/androidMain/res"
+
+          def edit(path, old, new, count=1, regex=False):
+              p = Path(path); s = p.read_text()
+              if regex:
+                  s2, n = re.subn(old, new, s, flags=re.S)
+              else:
+                  n = s.count(old); s2 = s.replace(old, new)
+              if n < 1:
+                  sys.exit(f"PATCH FAILED: pattern not found in {path}: {old[:60]!r}")
+              p.write_text(s2); print(f"ok  {path} ({n})")
+
+          # 1) Name + package id
+          edit(RES / "values/strings.xml", '<string name="app_name">Nuvio</string>', '<string name="app_name">AniTV</string>')
+          edit(ROOT / "androidApp/src/debug/res/values/strings.xml", "Nuvio Debug", "AniTV Debug")
+          edit(ROOT / "androidApp/build.gradle.kts", 'applicationId = "com.nuvio.app"', 'applicationId = "com.anitv.app"')
+
+          # 2) Netflix-style dark + red palette (replaces the built-in Crimson theme)
+          edit(UI / "core/ui/ThemeColors.kt",
+               r"val Crimson = ThemeColorPalette\(.*?\n    \)\n",
+               '''val Crimson = ThemeColorPalette(
+                  secondary = Color(0xFFE50914),
+                  secondaryVariant = Color(0xFFB20710),
+                  nativeAccentHex = "#E50914",
+                  focusRing = Color(0xFFFF3B45),
+                  focusBackground = Color(0xFF2A0A0C),
+                  background = Color(0xFF000000),
+                  backgroundElevated = Color(0xFF141414),
+                  backgroundCard = Color(0xFF1F1F1F),
+              )
+          ''', regex=True)
+
+          # 3) Make that palette the default theme
+          edit(UI / "features/settings/ThemeSettingsRepository.kt", "AppTheme.WHITE", "AppTheme.CRIMSON")
+          edit(UI / "features/membership/ThemeAccess.kt", "?: AppTheme.WHITE", "?: AppTheme.CRIMSON")
+          edit(UI / "core/ui/Theme.kt", "staticCompositionLocalOf { AppTheme.WHITE }", "staticCompositionLocalOf { AppTheme.CRIMSON }")
+          edit(RES / "values/colors.xml", '<color name="nuvio_background">#0D0D0D</color>', '<color name="nuvio_background">#000000</color>')
+
+          # 4) Anime only: keep only catalogs whose type is "anime" (e.g. the Kitsu catalog addon)
+          edit(UI / "features/home/HomeCatalogDefinitions.kt",
+               ".filter { catalog -> catalog.extra.none { it.isRequired } }",
+               '.filter { catalog -> catalog.type.equals("anime", ignoreCase = true) }\n            .filter { catalog -> catalog.extra.none { it.isRequired } }')
+
+          # 5) Logo + launcher icons
+          def font(sz):
+              for f in ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"):
+                  if Path(f).exists(): return ImageFont.truetype(f, sz)
+              return ImageFont.load_default()
+
+          def glyph(size, bg=None, fg=(229, 9, 20, 255), inset=1.0):
+              S = size * 4
+              img = Image.new("RGBA", (S, S), bg or (0, 0, 0, 0))
+              d = ImageDraw.Draw(img)
+              m = S * (1 - 0.56 * inset) / 2          # keep inside adaptive-icon safe zone
+              w = S - 2 * m
+              # stylised "A": two legs + play-triangle crossbar
+              top = (S / 2, m); bl = (m, S - m); br = (S - m, S - m)
+              t = w * 0.17
+              d.polygon([top, (top[0] + t, top[1]), (br[0], br[1]), (br[0] - t * 1.1, br[1])], fill=fg)
+              d.polygon([top, (top[0] - t, top[1]), (bl[0], bl[1]), (bl[0] + t * 1.1, bl[1])], fill=fg)
+              cx, cy, r = S / 2 - w * 0.035, S * 0.64, w * 0.15
+              d.polygon([(cx - r * 0.7, cy - r), (cx - r * 0.7, cy + r), (cx + r * 1.1, cy)], fill=(255, 255, 255, 255))
+              return img.resize((size, size), Image.LANCZOS)
+
+          fg_sizes = {"mdpi": 108, "hdpi": 162, "xhdpi": 216, "xxhdpi": 324, "xxxhdpi": 432}
+          leg_sizes = {"mdpi": 48, "hdpi": 72, "xhdpi": 96, "xxhdpi": 144, "xxxhdpi": 192}
+          for dpi, sz in fg_sizes.items():
+              d = RES / f"mipmap-{dpi}"
+              glyph(sz).save(d / "ic_launcher_foreground.webp", "WEBP", lossless=True)
+              mono = glyph(sz, fg=(255, 255, 255, 255)); mono.save(d / "ic_launcher_monochrome.webp", "WEBP", lossless=True)
+          for dpi, sz in leg_sizes.items():
+              d = RES / f"mipmap-{dpi}"
+              for n in ("ic_launcher.webp", "ic_launcher_round.webp"):
+                  icon = Image.new("RGBA", (sz * 4, sz * 4), (0, 0, 0, 255))
+                  icon.alpha_composite(glyph(sz * 4, inset=1.5))
+                  icon = icon.resize((sz, sz), Image.LANCZOS)
+                  if "round" in n:
+                      mask = Image.new("L", (sz, sz), 0); ImageDraw.Draw(mask).ellipse((0, 0, sz - 1, sz - 1), fill=255)
+                      icon.putalpha(mask)
+                  icon.save(d / n, "WEBP", lossless=True)
+
+          # Standalone 1024px logo for stores / README
+          logo = Image.new("RGBA", (1024, 1024), (0, 0, 0, 255))
+          logo.alpha_composite(glyph(1024, inset=1.45))
+          logo.save("anitv-logo.png"); print("ok  anitv-logo.png")
+          print("\nDone. Next: commit, push, run the 'Build AniTV APK' workflow.")
+          PYEOF
+          python anitv_rebrand.py
+      - run: touch local.properties
+      - name: Build APK
+        run: ./gradlew :androidApp:assembleFullDebug -Pnuvio.android.distribution=full -Pnuvio.ios.distribution=appstore --stacktrace
+      - uses: actions/upload-artifact@v7
+        with:
+          name: AniTV-apk
+          path: androidApp/build/outputs/apk/full/debug/*.apk
+          if-no-files-found: error
